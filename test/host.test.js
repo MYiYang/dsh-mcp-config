@@ -40,17 +40,23 @@ function makeReq(method, path, body) {
 
 /**
  * 搭一套桩 DSH，把插件 apply 起来，返回能直接调路由的 harness。
- * @param {{staticEntries?: Array<object>, importFails?: boolean, toolsAvailable?: boolean, loaderAvailable?: boolean}} [options] - 桩的开关。
+ * @param {{staticEntries?: Array<object>, importFails?: boolean, toolsAvailable?: boolean, loaderAvailable?: boolean, modernConnection?: boolean, legacyRejected?: boolean, modernTools?: boolean}} [options] - 桩的开关。
  * @returns {Promise<object>} harness。
  */
 async function build(options = {}) {
-  const { staticEntries = [], importFails = false, toolsAvailable = true, loaderAvailable = true } = options
+  const {
+    staticEntries = [], importFails = false, toolsAvailable = true, loaderAvailable = true,
+    modernConnection = true, legacyRejected = false, modernTools = true,
+  } = options
   const registry = new Set()
   const mounted = []
   const routes = []
   const logs = []
 
-  const tools = { schemas: () => [...registry].map((name) => ({ name, description: name, parameters: { type: 'object' } })) }
+  const listTools = () => [...registry].map((name) => ({ name, description: name, parameters: { type: 'object' } }))
+  const tools = modernTools
+    ? { getAll: listTools, schemas: () => { throw new Error('modern tools must be read through getAll()') } }
+    : { schemas: listTools }
 
   const loader = {
     entries: () => staticEntries,
@@ -96,7 +102,9 @@ async function build(options = {}) {
         return () => { const index = routes.indexOf(route); if (index >= 0) routes.splice(index, 1) }
       },
     },
-    connection: { requestRejection: () => undefined },
+    connection: modernConnection
+      ? { admit: () => { throw new Error('modern routes must use the WebServer-admitted peer') } }
+      : { requestRejection: () => legacyRejected ? { status: 403 } : undefined },
   }
 
   const dir = mkdtempSync(join(tmpdir(), 'dsh-mcp-config-'))
@@ -104,13 +112,13 @@ async function build(options = {}) {
   await plugin.apply(ctx, { stateFile })
   assert.equal(routes.length, 1, 'apply 应该注册恰好一条路由')
 
-  async function call(method, path, body) {
+  async function call(method, path, body, peer = { principal: { kind: 'owner' } }) {
     const res = makeRes()
-    await routes[0].handler(makeReq(method, path, body), res)
+    await routes[0].handler(makeReq(method, path, body), res, peer)
     return res
   }
 
-  return { ctx, call, registry, mounted, logs, stateFile, dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  return { ctx, call, routes, registry, mounted, logs, stateFile, dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
 }
 
 test('健康检查与空状态', async (t) => {
@@ -126,6 +134,44 @@ test('健康检查与空状态', async (t) => {
   assert.equal(state.status, 200)
   assert.deepEqual(state.json().value.servers, [])
   assert.equal(state.headers['cache-control'], 'no-store')
+})
+
+test('新版连接：路由由 WebServer 准入，缺少 peer 时拒绝', async (t) => {
+  const h = await build()
+  t.after(h.cleanup)
+
+  assert.equal(h.routes[0].auth, 'required')
+  const res = makeRes()
+  await h.routes[0].handler(makeReq('GET', '/state'), res)
+  assert.equal(res.status, 401)
+  assert.equal(res.json().error.code, 'unauthorized')
+})
+
+test('旧版连接：没有 admit 时保留 requestRejection 兼容分支', async (t) => {
+  const h = await build({ modernConnection: false })
+  t.after(h.cleanup)
+
+  assert.equal(h.routes[0].auth, undefined)
+  assert.equal((await h.call('GET', '/state')).status, 200)
+
+  const denied = await build({ modernConnection: false, legacyRejected: true })
+  t.after(denied.cleanup)
+  assert.equal((await denied.call('GET', '/state')).status, 403)
+})
+
+test('旧版工具注册表：没有 getAll 时回退 schemas', async (t) => {
+  const h = await build({
+    modernTools: false,
+    staticEntries: [{
+      id: 'e1', disabled: false,
+      options: { name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'legacy', transport: 'stdio', command: 'node' } },
+    }],
+  })
+  t.after(h.cleanup)
+
+  h.registry.add('mcp__legacy__alpha')
+  const value = (await h.call('GET', '/state')).json().value
+  assert.equal(value.staticServers[0].toolCount, 1)
 })
 
 test('静态清单只认官方 mcp-client 行，且不泄露 env', async (t) => {
@@ -287,8 +333,8 @@ test('状态文件被外部改动时会被感知并重挂', async (t) => {
   assert.equal(h.mounted.length, 2, '外部新增的也要挂上')
 })
 
-test('越权与异常一律拒绝（fail closed）', async (t) => {
-  const h = await build()
+test('旧版越权与异常一律拒绝（fail closed）', async (t) => {
+  const h = await build({ modernConnection: false })
   t.after(h.cleanup)
 
   const original = h.ctx.connection.requestRejection

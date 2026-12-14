@@ -14,7 +14,8 @@
  *    挂载成功即完成连接与工具注册（工具名仍是 `mcp__<name>__<tool>`），卸载即断开
  *    并注销工具。配置持久化在本插件自己的状态文件里，不写用户的 cordis.patch.yml。
  *
- * 路由（都由 connection.requestRejection 把关，只有本机已登录的页面能调）：
+ * 路由（新版由 WebServer 的 auth: 'required' 准入，旧版兼容
+ * connection.requestRejection；只有本机已登录的页面能调）：
  *   GET  /dsh-mcp-config/api/ping
  *   GET  /dsh-mcp-config/api/state
  *   POST /dsh-mcp-config/api/servers
@@ -255,10 +256,15 @@ function normalizeServer(input, existing = {}) {
  * @returns {number} 工具数。
  */
 function countTools(tools, serverName) {
-  if (tools === undefined || tools === null || typeof tools.schemas !== 'function') return 0
+  if (tools === undefined || tools === null) return 0
   try {
     const prefix = `mcp__${serverName}__`
-    const schemas = tools.schemas()
+    // DSH 新版工具注册表提供 getAll()；旧版只有 schemas()。
+    const schemas = typeof tools.getAll === 'function'
+      ? tools.getAll()
+      : typeof tools.schemas === 'function'
+        ? tools.schemas()
+        : []
     let count = 0
     for (const schema of schemas) {
       if (typeof schema?.name === 'string' && schema.name.startsWith(prefix)) count += 1
@@ -552,7 +558,7 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  /** 只有本机已登录页面能调这些路由。 */
+  /** 旧版 DSH 的只读准入判断；新版走 WebServer 传入的 Peer。 */
   const admits = (req) => {
     try {
       return ctx.connection.requestRejection(req) === undefined
@@ -561,76 +567,87 @@ export async function apply(ctx, config = {}) {
     }
   }
 
+  // DSH 0.2.2-rc.2 起 requestRejection 被移除，WebServer 自己完成准入并把
+  // 认证后的 Peer 传给 handler；更旧的 DSH 仍走上面的兼容判断。
+  const peerAuth = typeof ctx.connection?.admit === 'function'
+
+  const route = {
+    kind: 'prefix',
+    path: API_PREFIX,
+    ...(peerAuth ? { auth: 'required' } : {}),
+    handler: async (req, res, peer) => {
+      if (peerAuth) {
+        if (peer === undefined) {
+          writeFailure(res, 401, 'unauthorized', 'unauthorized')
+          return
+        }
+      } else if (!admits(req)) {
+        writeFailure(res, 403, 'forbidden', 'forbidden')
+        return
+      }
+      const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+      if (!pathname.startsWith(`${API_PREFIX}/`)) {
+        writeFailure(res, 404, 'not-found', 'unknown endpoint')
+        return
+      }
+      const parts = pathname.slice(API_PREFIX.length + 1).split('/').filter((part) => part !== '')
+      try {
+        if (parts.length === 0) {
+          writeFailure(res, 404, 'not-found', 'unknown endpoint')
+          return
+        }
+        const [head, ...rest] = parts
+        if (head === 'ping' && req.method === 'GET') {
+          writeJson(res, 200, { ok: true, value: await operations.ping() })
+          return
+        }
+        if (head === 'state' && req.method === 'GET') {
+          writeJson(res, 200, { ok: true, value: await operations.state() })
+          return
+        }
+        if (head === 'servers') {
+          if (parts.length === 1 && req.method === 'POST') {
+            const payload = await readJsonBody(req)
+            writeJson(res, 200, { ok: true, value: await operations.add(payload) })
+            return
+          }
+          if (parts.length >= 2) {
+            const id = decodeURIComponent(parts[1])
+            if (parts.length === 2 && req.method === 'PUT') {
+              const payload = { ...(await readJsonBody(req)), id }
+              writeJson(res, 200, { ok: true, value: await operations.update(payload) })
+              return
+            }
+            if (parts.length === 2 && req.method === 'DELETE') {
+              writeJson(res, 200, { ok: true, value: await operations.remove({ id }) })
+              return
+            }
+            if (parts.length === 3 && parts[2] === 'enabled' && req.method === 'POST') {
+              const payload = { ...(await readJsonBody(req)), id }
+              writeJson(res, 200, { ok: true, value: await operations.setEnabled(payload) })
+              return
+            }
+            if (parts.length === 3 && parts[2] === 'reconnect' && req.method === 'POST') {
+              writeJson(res, 200, { ok: true, value: await operations.reconnect({ id }) })
+              return
+            }
+          }
+        }
+        writeFailure(res, 404, 'not-found', 'unknown endpoint')
+      } catch (error) {
+        if (error instanceof SettingsError) {
+          writeFailure(res, error.status, error.code, error.message)
+          return
+        }
+        const message = error instanceof Error ? error.message : String(error)
+        ctx.logger?.error?.(`dsh-mcp-config: ${error instanceof Error ? error.stack : message}`)
+        writeFailure(res, 500, 'internal', 'internal error')
+      }
+    },
+  }
+
   ctx.effect(
-    () =>
-      ctx.webServer.register({
-        kind: 'prefix',
-        path: API_PREFIX,
-        handler: async (req, res) => {
-          if (!admits(req)) {
-            writeFailure(res, 403, 'forbidden', 'forbidden')
-            return
-          }
-          const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
-          if (!pathname.startsWith(`${API_PREFIX}/`)) {
-            writeFailure(res, 404, 'not-found', 'unknown endpoint')
-            return
-          }
-          const parts = pathname.slice(API_PREFIX.length + 1).split('/').filter((part) => part !== '')
-          try {
-            if (parts.length === 0) {
-              writeFailure(res, 404, 'not-found', 'unknown endpoint')
-              return
-            }
-            const [head, ...rest] = parts
-            if (head === 'ping' && req.method === 'GET') {
-              writeJson(res, 200, { ok: true, value: await operations.ping() })
-              return
-            }
-            if (head === 'state' && req.method === 'GET') {
-              writeJson(res, 200, { ok: true, value: await operations.state() })
-              return
-            }
-            if (head === 'servers') {
-              if (parts.length === 1 && req.method === 'POST') {
-                const payload = await readJsonBody(req)
-                writeJson(res, 200, { ok: true, value: await operations.add(payload) })
-                return
-              }
-              if (parts.length >= 2) {
-                const id = decodeURIComponent(parts[1])
-                if (parts.length === 2 && req.method === 'PUT') {
-                  const payload = { ...(await readJsonBody(req)), id }
-                  writeJson(res, 200, { ok: true, value: await operations.update(payload) })
-                  return
-                }
-                if (parts.length === 2 && req.method === 'DELETE') {
-                  writeJson(res, 200, { ok: true, value: await operations.remove({ id }) })
-                  return
-                }
-                if (parts.length === 3 && parts[2] === 'enabled' && req.method === 'POST') {
-                  const payload = { ...(await readJsonBody(req)), id }
-                  writeJson(res, 200, { ok: true, value: await operations.setEnabled(payload) })
-                  return
-                }
-                if (parts.length === 3 && parts[2] === 'reconnect' && req.method === 'POST') {
-                  writeJson(res, 200, { ok: true, value: await operations.reconnect({ id }) })
-                  return
-                }
-              }
-            }
-            writeFailure(res, 404, 'not-found', 'unknown endpoint')
-          } catch (error) {
-            if (error instanceof SettingsError) {
-              writeFailure(res, error.status, error.code, error.message)
-              return
-            }
-            const message = error instanceof Error ? error.message : String(error)
-            ctx.logger?.error?.(`dsh-mcp-config: ${error instanceof Error ? error.stack : message}`)
-            writeFailure(res, 500, 'internal', 'internal error')
-          }
-        },
-      }),
+    () => ctx.webServer.register(route),
     'dsh-mcp-config: /dsh-mcp-config/api routes',
   )
 
